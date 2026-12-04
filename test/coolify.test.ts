@@ -4,6 +4,7 @@ import type { Catalogue } from "../src/config";
 import {
 	assignProduction,
 	Coolify,
+	formatDeploymentLogs,
 	type ProdApplication,
 	type ProdResource,
 	prodStatus,
@@ -11,6 +12,46 @@ import {
 } from "../src/coolify";
 
 const TOKEN = "secret-token";
+
+test("deployment logs prefer visible output and fall back to hidden output", () => {
+	expect(
+		formatDeploymentLogs(
+			JSON.stringify([
+				{ hidden: true, output: "internal command" },
+				{ output: " checkout complete \r\n" },
+				{ type: "stderr" },
+				{ hidden: false, output: "\n build failed " },
+			])
+		)
+	).toBe("checkout complete\nbuild failed");
+	expect(
+		formatDeploymentLogs(
+			JSON.stringify([{ hidden: true, output: " first step " }])
+		)
+	).toBe("first step");
+});
+
+test("deployment logs preserve plain text, including malformed JSON", () => {
+	expect(formatDeploymentLogs("  pull image\r\nstart container\n")).toBe(
+		"pull image\nstart container"
+	);
+	expect(formatDeploymentLogs('[{"output":"truncated')).toBe(
+		'[{"output":"truncated'
+	);
+	expect(formatDeploymentLogs(null)).toBe("");
+});
+
+test("deployment logs limit the tail by line, including multiline entries", () => {
+	const logs = JSON.stringify([
+		{ output: "one\ntwo" },
+		{ output: "three\nfour\n" },
+	]);
+	expect(formatDeploymentLogs(logs, 2)).toBe("three\nfour");
+	const longLog = Array.from({ length: 2001 }, (_, index) => `line ${index}`);
+	expect(formatDeploymentLogs(longLog.join("\n"), 3000)).toBe(
+		longLog.slice(1).join("\n")
+	);
+});
 
 function application(
 	name: string,
@@ -159,6 +200,9 @@ function fakeCoolify(requests: string[]) {
 				},
 			],
 		},
+		"/deployments/deploy-1_test": {
+			logs: JSON.stringify([{ output: "checkout\nbuild" }]),
+		},
 		"/projects": [{ name: "altay", uuid: "p1" }],
 		"/projects/p1": {
 			environments: [{ id: 13, name: "production", uuid: "e1" }],
@@ -246,12 +290,25 @@ test("the hub reads Coolify with its token and passes only chosen fields on", as
 		},
 	]);
 	expect(JSON.stringify(deployments)).not.toContain("SECRET");
+	expect(await coolify.deploymentLogs("app-1", "deploy-1_test", 1)).toBe(
+		"build"
+	);
+	expect(requests.at(-1)).toBe("/deployments/deploy-1_test");
 	expect(await coolify.logs("app-1", 5)).toBe("line 1\nline 2");
 	// Cached: a second look does not ask Coolify again; an unknown application is refused locally.
 	const before = requests.length;
 	await coolify.view();
 	expect(requests.length).toBe(before);
 	await expect(coolify.logs("someone-else")).rejects.toThrow("нет приложения");
+	await expect(
+		coolify.deploymentLogs("someone-else", "../deployments")
+	).rejects.toThrow("нет приложения");
+	await expect(
+		coolify.deploymentLogs("app-1", "../deployments")
+	).rejects.toThrow("недопустимый UUID");
+	await expect(coolify.deploymentLogs("app-1", "")).rejects.toThrow(
+		"недопустимый UUID"
+	);
 	expect(requests.length).toBe(before);
 });
 

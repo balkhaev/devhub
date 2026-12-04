@@ -1,8 +1,108 @@
 import { expect, test } from "bun:test";
 
-import { parseArguments, reloadHub, scriptTargets } from "../src/cli";
+import {
+	parseArguments,
+	printLogs,
+	reloadHub,
+	scriptTargets,
+} from "../src/cli";
 import { authenticatedClient } from "../src/client";
 import { catalogueSchema } from "../src/config";
+import {
+	type ProdApplication,
+	type ProdDeployment,
+	prodStatus,
+} from "../src/coolify";
+
+function logApplication(name: string): ProdApplication {
+	return {
+		branch: "main",
+		buildPack: null,
+		commit: null,
+		console: null,
+		domains: [],
+		environment: null,
+		kind: "application",
+		lastOnlineAt: null,
+		name,
+		project: "demo",
+		repository: null,
+		status: prodStatus(null),
+		updatedAt: null,
+		uuid: name,
+	};
+}
+
+function logDeployment(status: string): ProdDeployment {
+	return {
+		commit: "abc1234def",
+		console: null,
+		createdAt: "2026-12-04T06:00:00Z",
+		finishedAt: status === "in_progress" ? null : "2026-12-04T06:05:00Z",
+		message: "Update image",
+		status,
+		trigger: "manual",
+		uuid: `deploy-${status}`,
+	};
+}
+
+test("prod logs continue after read errors and show unfinished deployments before runtime logs", async () => {
+	const output: string[] = [];
+	const deploymentReads: string[][] = [];
+	await printLogs(
+		{
+			deploymentLogs(app, uuid, lines) {
+				expect(lines).toBe(40);
+				deploymentReads.push([app, uuid]);
+				return app === "in_progress"
+					? Promise.reject(new Error("deployment log error"))
+					: Promise.resolve("build failed");
+			},
+			deployments(app, take) {
+				expect(take).toBe(3);
+				if (app === "legacy") {
+					return Promise.reject(new Error("history error"));
+				}
+				return Promise.resolve([logDeployment(app), logDeployment("finished")]);
+			},
+			logs(app, lines) {
+				expect(lines).toBe(40);
+				return app === "legacy"
+					? Promise.reject(new Error("HTTP 400"))
+					: Promise.resolve(`runtime ${app}`);
+			},
+		},
+		{
+			applications: ["legacy", "failed", "in_progress", "finished"].map(
+				logApplication
+			),
+			coolifyProjects: [],
+			id: "demo",
+			resources: [],
+		},
+		40,
+		(text) => output.push(text)
+	);
+	expect(deploymentReads).toEqual([
+		["failed", "deploy-failed"],
+		["in_progress", "deploy-in_progress"],
+	]);
+	const printed = output.join("");
+	expect(printed).toContain(
+		"== legacy\n  история деплоев недоступна: history error\n  лог контейнера недоступен: HTTP 400\n"
+	);
+	expect(printed).toContain(
+		"деплой failed · abc1234 · 2026-12-04T06:00:00Z · завершён 2026-12-04T06:05:00Z · Update image"
+	);
+	expect(printed).toContain("ранее finished · abc1234");
+	expect(printed).toContain(
+		"--- лог деплоя deploy-failed (failed) ---\nbuild failed\n--- лог контейнера ---\nruntime failed"
+	);
+	expect(printed).toContain(
+		"--- лог деплоя deploy-in_progress (in_progress) ---\n  лог деплоя недоступен: deployment log error\n--- лог контейнера ---\nruntime in_progress"
+	);
+	expect(printed).toContain("runtime finished");
+});
 
 test("CLI forwards custom creation folder as one argument", () => {
 	expect(

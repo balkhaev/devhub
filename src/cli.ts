@@ -12,7 +12,7 @@ import {
 	loadManifest,
 	type ProjectConfig,
 } from "./config";
-import { Coolify, type ProdProject } from "./coolify";
+import { Coolify, type ProdDeployment, type ProdProject } from "./coolify";
 import { type CreateJob, isTemplate } from "./create";
 import { type HubView, samePath } from "./hub";
 import { ensureHub } from "./open";
@@ -428,22 +428,63 @@ function printProd(project: ProdProject): void {
 	}
 }
 
-/** Each application's last deployment and recent log lines. */
-async function printLogs(
-	coolify: Coolify,
+function deploymentSummary(deployment: ProdDeployment): string {
+	return [
+		deployment.status,
+		deployment.commit?.slice(0, 7),
+		deployment.createdAt,
+		deployment.finishedAt && `завершён ${deployment.finishedAt}`,
+		deployment.message,
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+
+const LOG_ERROR_LINE_BREAK = /\s*[\r\n]+\s*/g;
+
+function logReadError(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return message.replace(LOG_ERROR_LINE_BREAK, " ");
+}
+
+/** Each application's recent deployments and log lines. */
+export async function printLogs(
+	coolify: Pick<Coolify, "deployments" | "deploymentLogs" | "logs">,
 	project: ProdProject,
-	lines: number
+	lines: number,
+	write: (text: string) => void = (text) => process.stdout.write(text)
 ): Promise<void> {
 	for (const app of project.applications) {
-		// biome-ignore lint/performance/noAwaitInLoops: printed in order, one application at a time
-		const [deployment] = await coolify.deployments(app.uuid, 1);
-		process.stdout.write(
-			`
-== ${app.name}${deployment ? ` · деплой ${deployment.status} ${deployment.createdAt ?? ""} ${deployment.message ?? ""}` : ""}
-`
-		);
-		process.stdout.write(`${await coolify.logs(app.uuid, lines)}
-`);
+		write(`\n== ${app.name}\n`);
+		let latest: ProdDeployment | undefined;
+		try {
+			// biome-ignore lint/performance/noAwaitInLoops: keep each application's output together
+			const deployments = await coolify.deployments(app.uuid, 3);
+			[latest] = deployments;
+			if (latest) {
+				write(`  деплой ${deploymentSummary(latest)}\n`);
+			}
+			for (const previous of deployments.slice(1, 3)) {
+				write(`  ранее ${deploymentSummary(previous)}\n`);
+			}
+		} catch (error) {
+			write(`  история деплоев недоступна: ${logReadError(error)}\n`);
+		}
+		if (latest && latest.status !== "finished") {
+			write(`--- лог деплоя ${latest.uuid} (${latest.status}) ---\n`);
+			try {
+				const log = await coolify.deploymentLogs(app.uuid, latest.uuid, lines);
+				write(`${log || "лог пока пуст"}\n`);
+			} catch (error) {
+				write(`  лог деплоя недоступен: ${logReadError(error)}\n`);
+			}
+		}
+		try {
+			const log = await coolify.logs(app.uuid, lines);
+			write(`--- лог контейнера ---\n${log}\n`);
+		} catch (error) {
+			write(`  лог контейнера недоступен: ${logReadError(error)}\n`);
+		}
 	}
 }
 

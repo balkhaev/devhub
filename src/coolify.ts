@@ -94,6 +94,7 @@ const REPOSITORY =
 const SLUG = /^[\w.-]+\/[\w.-]+$/;
 const GIT_SUFFIX = /\.git$/;
 const LINES = /\r?\n/;
+const INVALID_DEPLOYMENT_ID_CHAR = /[^a-zA-Z0-9_-]/;
 const REGISTRY_STRING = /\s+REG_(?:EXPAND_)?SZ\s+/;
 const TRAILING_SLASHES = /\/+$/;
 const NOT_WORD = /[^a-z0-9]+/g;
@@ -101,8 +102,51 @@ const CACHE_MS = 30_000;
 const TIMEOUT_MS = 20_000;
 const MIN_PREFIX = 3;
 const MAX_LOG_LINES = 2000;
+const DEFAULT_LOG_LINES = 200;
 /** The placeholder repository Coolify keeps for image and compose resources. */
 const PLACEHOLDER_REPOSITORY = "coollabsio/coolify";
+
+const deploymentLogEntry = z.object({
+	hidden: z.boolean().optional(),
+	output: z.string(),
+});
+
+function logLineCount(lines: number): number {
+	return Math.max(
+		1,
+		Math.min(Math.trunc(lines) || DEFAULT_LOG_LINES, MAX_LOG_LINES)
+	);
+}
+
+export function formatDeploymentLogs(
+	raw: unknown,
+	lines = DEFAULT_LOG_LINES
+): string {
+	let parsed: unknown;
+	try {
+		parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+	} catch {
+		parsed = raw;
+	}
+
+	let output = typeof raw === "string" ? raw : "";
+	if (Array.isArray(parsed)) {
+		const visible: string[] = [];
+		const hidden: string[] = [];
+		for (const entry of parsed) {
+			const result = deploymentLogEntry.safeParse(entry);
+			if (!result.success) {
+				continue;
+			}
+			const message = result.data.output.trim();
+			if (message) {
+				(result.data.hidden ? hidden : visible).push(message);
+			}
+		}
+		output = (visible.length ? visible : hidden).join("\n");
+	}
+	return output.trim().split(LINES).slice(-logLineCount(lines)).join("\n");
+}
 
 const rawApplication = z.looseObject({
 	build_pack: z.string().nullish(),
@@ -669,14 +713,26 @@ export class Coolify {
 		});
 	}
 
-	async logs(uuid: string, lines = 200): Promise<string> {
-		await this.known(uuid);
-		const count = Math.max(
-			1,
-			Math.min(Math.trunc(lines) || 200, MAX_LOG_LINES)
-		);
+	async deploymentLogs(
+		appUuid: string,
+		deploymentUuid: string,
+		lines = DEFAULT_LOG_LINES
+	): Promise<string> {
+		await this.known(appUuid);
+		if (!deploymentUuid || INVALID_DEPLOYMENT_ID_CHAR.test(deploymentUuid)) {
+			throw new CoolifyError("недопустимый UUID деплоя", { status: 400 });
+		}
 		const body = await this.get(
-			`/applications/${encodeURIComponent(uuid)}/logs?lines=${count}`
+			`/deployments/${encodeURIComponent(deploymentUuid)}`
+		);
+		const parsed = z.object({ logs: z.unknown() }).safeParse(body);
+		return parsed.success ? formatDeploymentLogs(parsed.data.logs, lines) : "";
+	}
+
+	async logs(uuid: string, lines = DEFAULT_LOG_LINES): Promise<string> {
+		await this.known(uuid);
+		const body = await this.get(
+			`/applications/${encodeURIComponent(uuid)}/logs?lines=${logLineCount(lines)}`
 		);
 		const parsed = z
 			.looseObject({ logs: z.string().nullish() })
