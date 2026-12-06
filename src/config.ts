@@ -47,6 +47,8 @@ const serviceSchema = z.strictObject({
 	health: z.string().optional(),
 	host: z.string().default("127.0.0.1"),
 	id: z.string().regex(ID),
+	/** Process-tree memory limit in MiB; 0 disables the watchdog for this service. */
+	maxMemoryMb: z.number().int().nonnegative().optional(),
 	name: z.string().min(1),
 	/** What to start first: other services (`project/service`) and Docker Compose projects (`docker:<name>`). */
 	needs: z.array(z.string()).default([]),

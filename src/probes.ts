@@ -112,14 +112,17 @@ export interface ProcessInfo {
 	command: string;
 	/** UTC CIM creation ticks; unlike a numeric PID, this identifies one lifetime. */
 	created?: string;
+	/** Bytes, using the larger of the working set and private commit (even when paged out). */
+	memoryBytes?: number;
 	name: string;
 	parent: number;
 	pid: number;
 }
 
-/** Command lines and parents of processes, through one PowerShell call. */
+/** Read identities or a full process-tree snapshot through one CIM query. */
 export async function processInfo(
-	pids: readonly number[]
+	pids: readonly number[],
+	includeDescendants = false
 ): Promise<Map<number, ProcessInfo>> {
 	const found = new Map<number, ProcessInfo>();
 	const ids = pids.filter((pid) => Number.isInteger(pid) && pid > 0);
@@ -127,7 +130,10 @@ export async function processInfo(
 		return found;
 	}
 	const filter = ids.map((pid) => `ProcessId=${pid}`).join(" or ");
-	const script = `Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{Name='Created';Expression={$_.CreationDate.ToUniversalTime().Ticks.ToString()}} | ConvertTo-Json -Compress`;
+	const query = includeDescendants ? "" : ` -Filter '${filter}'`;
+	const properties =
+		"ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize,PrivatePageCount";
+	const script = `Get-CimInstance Win32_Process${query} -Property ${properties},CreationDate | Select-Object ${properties},@{Name='Created';Expression={$_.CreationDate.ToUniversalTime().Ticks.ToString()}} | ConvertTo-Json -Compress`;
 	const text = await capture("powershell", [
 		"-NoProfile",
 		"-NonInteractive",
@@ -143,9 +149,16 @@ export async function processInfo(
 			| Record<string, unknown>[];
 		for (const entry of Array.isArray(value) ? value : [value]) {
 			const pid = Number(entry.ProcessId);
+			const memoryBytes = Math.max(
+				Number(entry.WorkingSetSize ?? 0),
+				Number(entry.PrivatePageCount ?? 0)
+			);
 			found.set(pid, {
 				command: String(entry.CommandLine ?? ""),
 				created: String(entry.Created ?? ""),
+				...(memoryBytes > 0 && Number.isFinite(memoryBytes)
+					? { memoryBytes }
+					: {}),
 				name: String(entry.Name ?? ""),
 				parent: Number(entry.ParentProcessId ?? 0),
 				pid,

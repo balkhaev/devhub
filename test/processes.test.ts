@@ -72,6 +72,19 @@ test("the batch file runs the command in its folder, with its environment, into 
 	expect(lines).toContain("call npm run dev");
 });
 
+test("both launchers apply the Bun watch policy without changing the configured command", () => {
+	const command = "bun run --hot src/index.ts";
+	const service = serviceWith({ command });
+	const flag = process.env.DEVHUB_ALLOW_BUN_HOT === "1" ? "--hot" : "--watch";
+	const launch = `bun run ${flag} src/index.ts`;
+	expect(batchOf(service, "log", "exit")).toContain(`call ${launch}`);
+	expect(detachedCommand(service)).toBe(launch);
+	expect(service.command).toBe(command);
+	const optedIn = serviceWith({ command, env: { DEVHUB_ALLOW_BUN_HOT: "1" } });
+	expect(batchOf(optedIn, "log", "exit")).toContain(`call ${command}`);
+	expect(detachedCommand(optedIn)).toBe(command);
+});
+
 test("a value a batch file cannot carry is refused", () => {
 	expect(() =>
 		batchOf(

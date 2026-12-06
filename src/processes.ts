@@ -20,6 +20,7 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 
+import { bunWatchCommand } from "./bun-watch";
 import { developmentSourceIssue } from "./checkouts";
 import type { Service } from "./config";
 import {
@@ -39,7 +40,7 @@ import {
 	saveIntent,
 } from "./desktop-launch";
 import { nextDevNodeOptions } from "./next-dev-memory";
-import { capture, type ProcessInfo, processInfo } from "./probes";
+import { capture, type ProcessInfo, processInfo, run } from "./probes";
 
 /**
  * The dev servers the hub starts. Each runs on its own, hidden, with its output in `.logs/<project>-<service>.log`,
@@ -188,7 +189,12 @@ export function alive(pid: number): boolean {
 /** Ends a process and every process under it. */
 export async function killTree(pid: number): Promise<void> {
 	if (WINDOWS) {
-		await capture("taskkill", ["/pid", String(pid), "/T", "/F"]);
+		const result = await run("taskkill", ["/pid", String(pid), "/T", "/F"]);
+		if (result.code !== 0 && alive(pid)) {
+			throw new Error(
+				`не удалось завершить дерево PID ${pid}: ${result.err.trim() || `taskkill (${result.code})`}`
+			);
+		}
 		return;
 	}
 	try {
@@ -254,8 +260,15 @@ export function windowsCommand(command: string): string {
 	);
 }
 
+function serviceLaunchCommand(service: Service): string {
+	return bunWatchCommand(
+		service.command ?? "",
+		service.env.DEVHUB_ALLOW_BUN_HOT
+	);
+}
+
 function batchRun(service: Service): string[] {
-	const command = windowsCommand(service.command ?? "");
+	const command = windowsCommand(serviceLaunchCommand(service));
 	if (service.restart === "never") {
 		return [`call ${command}`, "exit /b %errorlevel%"];
 	}
@@ -274,7 +287,7 @@ function batchRun(service: Service): string[] {
 
 /** A POSIX supervisor keeps the same process-group owner between retries. */
 export function detachedCommand(service: Service): string {
-	const command = service.command ?? "";
+	const command = serviceLaunchCommand(service);
 	if (service.restart === "never") {
 		return command;
 	}
@@ -693,7 +706,7 @@ export class Processes {
 		await rotateLog(log);
 		await appendFile(
 			log,
-			`\n=== ${stamp()} · ${service.command} (в ${service.workdir})\n`
+			`\n=== ${stamp()} · ${serviceLaunchCommand(service)} (в ${service.workdir})\n`
 		);
 		let pid = 0;
 		if (WINDOWS) {
@@ -891,17 +904,28 @@ export class Processes {
 			}
 			return false;
 		}
+		const wasStopping = entry.stopping;
 		entry.stopping = true;
+		let saveError: unknown;
+		await this.save().catch((error: unknown) => {
+			saveError = error;
+		});
 		let stopped = false;
-		try {
-			await this.save();
-		} finally {
-			// A storage failure must not prevent an explicit stop of our live process.
-			if (!entry.exit && alive(entry.pid)) {
+		// A storage failure must not prevent an explicit stop of our live process.
+		if (!entry.exit && alive(entry.pid)) {
+			try {
 				await this.stopOwned(service.key, entry);
-				stopped = true;
+			} catch (error) {
+				// A failed termination is still live and can be checked again by the watchdog.
+				entry.stopping = wasStopping;
+				await this.save().catch(() => undefined);
+				throw error;
 			}
-			this.sweep();
+			stopped = true;
+		}
+		this.sweep();
+		if (saveError) {
+			throw saveError;
 		}
 		if (cancellationError) {
 			throw cancellationError;

@@ -1,6 +1,7 @@
 // biome-ignore-all lint/suspicious/noUnnecessaryConditions: runtime Map lookups, Array.find and optional health URLs can be absent despite the analyzer
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { isInsideProject } from "./checkouts";
 import {
 	type Catalogue,
@@ -27,6 +28,12 @@ import {
 	processInfo,
 } from "./probes";
 import { alive, killTree, type Managed, Processes } from "./processes";
+import {
+	defaultMemoryLimitMb,
+	MEMORY_MIB,
+	MEMORY_RESTART_COOLDOWN_MS,
+	processTreeMemory,
+} from "./service-memory";
 import { type ProjectMode, workflowPolicySchema } from "./workflow-policy";
 
 /**
@@ -316,6 +323,14 @@ interface Claim {
 	owner: OwnerView;
 }
 
+interface MemoryTarget {
+	limit: number;
+	managed: Managed;
+	service: Service;
+}
+
+type StartMode = "manual" | "recovery" | "memory";
+
 /** Runtime hooks let lifecycle checks run without launching applications in tests. */
 export interface HubRuntime {
 	composeAction?: typeof composeAction;
@@ -341,7 +356,14 @@ export class Hub {
 	private readonly runtime: Required<HubRuntime>;
 	private readonly starting = new Map<string, Promise<void>>();
 	private readonly cancelledStarts = new Set<string>();
-	private identityReading: Promise<void> | null = null;
+	private identityReading: Promise<Map<number, ProcessInfo>> | null = null;
+	private readonly defaultMemoryMb = defaultMemoryLimitMb(
+		process.env.DEVHUB_MAX_SERVICE_MEMORY_MB
+	);
+	private readonly memoryOverLimit = new Map<string, MemoryTarget>();
+	private readonly memoryRestartAfter = new Map<string, number>();
+	private readonly memoryWarnings = new Map<string, string>();
+	private readonly memoryActions = new Set<string>();
 	private readonly stoppedServices = new Set<string>();
 	private readonly recoveryAfter = new Map<string, number>();
 	private readonly recoveries = new Map<string, Promise<void>>();
@@ -429,29 +451,160 @@ export class Hub {
 	 */
 	private tick(): void {
 		this.ticks += 1;
-		this.processes.sweep();
-		this.recoverExited().catch(() => undefined);
-		if (this.listeners.size === 0) {
-			const pids = this.processes.identityPids();
-			if (pids.length && !this.identityReading) {
-				this.identityReading = this.runtime
-					.processInfo(pids)
-					.then((info) => {
-						this.processes.sweep(info);
-					})
-					.catch(() => undefined)
-					.finally(() => {
-						this.identityReading = null;
-					});
-				// Readiness belongs to the existing per-service recovery promises, never to the snapshot lock.
-				this.identityReading
-					.then(() => this.recoverExited())
-					.catch(() => undefined);
-			}
+		this.monitorManagedProcesses().catch(() => undefined);
+		if (this.listeners.size && !this.reading) {
+			this.refresh(this.ticks % FULL_EVERY === 0).catch(() => undefined);
+		}
+	}
+
+	/** Sample once per monitor tick, even when nobody watches the UI or a service is warming up. */
+	async monitorManagedProcesses(): Promise<void> {
+		if (!this.recoveryEnabled || this.identityReading) {
 			return;
 		}
-		if (!this.reading) {
-			this.refresh(this.ticks % FULL_EVERY === 0).catch(() => undefined);
+		this.processes.sweep();
+		const targets: MemoryTarget[] = [];
+		for (const service of this.services) {
+			const limit = service.maxMemoryMb ?? this.defaultMemoryMb;
+			const managed = this.processes.get(service.key);
+			if (limit && managed && !managed.exit && !managed.stopping) {
+				targets.push({ limit, managed, service });
+			}
+		}
+		const pids = [
+			...new Set([
+				...this.processes.identityPids(),
+				...targets.map(({ managed }) => managed.pid),
+			]),
+		];
+		const treeSnapshot = targets.length > 0;
+		this.identityReading = pids.length
+			? this.runtime.processInfo(pids, treeSnapshot).catch(() => new Map())
+			: Promise.resolve(new Map());
+		const info = await this.identityReading;
+		this.identityReading = null;
+		this.processes.sweep(info);
+		this.recoverExited().catch(() => undefined);
+		if (this.recoveryEnabled) {
+			await this.checkMemory(targets, info);
+		}
+	}
+
+	private async checkMemory(
+		targets: MemoryTarget[],
+		info: Map<number, ProcessInfo>
+	): Promise<void> {
+		const treeBytes = processTreeMemory(info);
+		const previous = new Map(this.memoryOverLimit);
+		this.memoryOverLimit.clear();
+		const actions = targets.flatMap((target) => {
+			const { limit, managed, service } = target;
+			const { key } = service;
+			const bytes = treeBytes(managed.pid);
+			if (bytes <= limit * MEMORY_MIB || !this.canMitigateMemory(target)) {
+				return [];
+			}
+			const prior = previous.get(key);
+			if (prior?.managed !== managed || prior.limit !== limit) {
+				this.memoryOverLimit.set(key, target);
+				return [];
+			}
+			return [this.mitigateMemory(target, Math.round(bytes / MEMORY_MIB))];
+		});
+		await Promise.all(actions);
+	}
+
+	private canMitigateMemory({
+		limit,
+		managed,
+		service,
+	}: MemoryTarget): boolean {
+		const current = this.service(service.key);
+		return Boolean(
+			this.recoveryEnabled &&
+				current &&
+				(current.maxMemoryMb ?? this.defaultMemoryMb) === limit &&
+				this.processes.get(service.key) === managed &&
+				!managed.exit &&
+				!managed.stopping &&
+				!this.stoppedServices.has(service.key) &&
+				!this.deleting.has(service.project.id)
+		);
+	}
+
+	private async logMemory(
+		{ managed, service }: MemoryTarget,
+		message: string
+	): Promise<void> {
+		const line = `=== ${new Date(this.runtime.now()).toLocaleString("ru-RU")} · ${message}\n`;
+		const writes = await Promise.allSettled([
+			appendFile(managed.log, line),
+			appendFile(
+				join(this.root, ".logs", "hub.log"),
+				`${service.key} · ${line}`
+			),
+		]);
+		if (writes.some((write) => write.status === "rejected")) {
+			console.warn(`${service.key} · ${line.trimEnd()}`);
+		}
+	}
+
+	private async mitigateMemory(
+		target: MemoryTarget,
+		memoryMb: number
+	): Promise<void> {
+		const { managed, service, limit } = target;
+		const { key } = service;
+		if (this.memoryActions.has(key)) {
+			return;
+		}
+		this.memoryActions.add(key);
+		if (this.starting.has(key)) {
+			// A service can exceed its limit before its health page answers.
+			this.cancelledStarts.add(key);
+		}
+		try {
+			let restart = false;
+			await this.serialize(key, async () => {
+				if (!this.canMitigateMemory(target)) {
+					return;
+				}
+				const over = `превышен лимит памяти (${memoryMb} МБ, лимит ${limit} МБ)`;
+				const cooling =
+					this.runtime.now() < (this.memoryRestartAfter.get(key) ?? 0);
+				const message = cooling
+					? `${over} — остановка: повторное превышение в течение минуты после перезапуска`
+					: `${over} — перезапуск`;
+				await this.logMemory(target, message);
+				await this.processes.stop(service);
+				if (!managed.exit && alive(managed.pid)) {
+					throw new Error(`PID ${managed.pid} всё ещё работает`);
+				}
+				if (cooling) {
+					this.stoppedServices.add(key);
+					this.memoryWarnings.set(key, message);
+				}
+				restart = !cooling;
+			});
+			await this.refresh();
+			if (restart) {
+				await this.waitForPort(key);
+				if (!this.stoppedServices.has(key) && this.recoveryEnabled) {
+					return this.requestStart(key, [], "memory").catch((error: unknown) =>
+						this.logMemory(
+							target,
+							`перезапуск после превышения лимита памяти: ${(error as Error).message}`
+						)
+					);
+				}
+			}
+		} catch (error) {
+			await this.logMemory(
+				target,
+				`защита от превышения лимита памяти: ${(error as Error).message}`
+			);
+		} finally {
+			this.memoryActions.delete(key);
 		}
 	}
 
@@ -476,7 +629,7 @@ export class Hub {
 		);
 		return Promise.all(
 			candidates.map((service) => {
-				const work = this.requestStart(service.key, [], true)
+				const work = this.requestStart(service.key, [], "recovery")
 					.then(() => {
 						this.recoveryAfter.delete(service.key);
 					})
@@ -607,17 +760,18 @@ export class Hub {
 
 	/** Ports, owners, health; in full also Docker and every health page again. */
 	private async read(full: boolean): Promise<void> {
+		const snapshot = this.identityReading;
 		const [v4, v6] = await Promise.all([
 			this.runtime.listeningPorts(),
 			this.runtime.listeningPortsV6(),
 		]);
 		this.ports = new Map([...v6, ...v4]);
 		this.processes.sweep();
+		await this.readOwners(await snapshot);
+		this.processes.sweep(this.info);
 		if (full) {
 			await this.readDocker();
 		}
-		await this.readOwners();
-		this.processes.sweep(this.info);
 		await this.readHealth(full);
 		this.claims = this.claim();
 		const next = this.build();
@@ -641,7 +795,9 @@ export class Hub {
 	}
 
 	/** Command lines of new processes behind ports and of their ancestors, which name the checkout. */
-	private async readOwners(): Promise<void> {
+	private async readOwners(
+		snapshot: Map<number, ProcessInfo> | null
+	): Promise<void> {
 		// Process ids are reused: forget the processes that ended.
 		for (const pid of this.info.keys()) {
 			if (!alive(pid)) {
@@ -655,9 +811,16 @@ export class Hub {
 			]),
 		];
 		for (let level = 0; level < ANCESTORS && wanted.length > 0; level += 1) {
-			// biome-ignore lint/performance/noAwaitInLoops: each level asks for the parents of the one before
-			const found = await this.runtime.processInfo(wanted);
+			const missing = wanted.filter((pid) => !snapshot?.has(pid));
+			const found = missing.length
+				? // biome-ignore lint/performance/noAwaitInLoops: each level asks for the parents of the one before
+					await this.runtime.processInfo(missing)
+				: new Map<number, ProcessInfo>();
 			for (const pid of wanted) {
+				const details = snapshot?.get(pid);
+				if (details) {
+					found.set(pid, details);
+				}
 				this.info.set(
 					pid,
 					found.get(pid) ?? { command: "", name: "", parent: 0, pid }
@@ -917,7 +1080,10 @@ export class Hub {
 				label: entry.label,
 				url: uiUrl(service, entry.url),
 			})),
-			warn: service.warn ?? null,
+			warn:
+				[service.warn, this.memoryWarnings.get(service.key)]
+					.filter(Boolean)
+					.join("\n") || null,
 			workdir: service.workdir,
 		};
 	}
@@ -1040,13 +1206,13 @@ export class Hub {
 
 	/** Starts once, after ready managed dependencies, and resolves only once this service is ready. */
 	startService(key: string, chain: string[] = []): Promise<void> {
-		return this.requestStart(key, chain, false);
+		return this.requestStart(key, chain, "manual");
 	}
 
 	private requestStart(
 		key: string,
 		chain: string[],
-		automatic: boolean
+		mode: StartMode
 	): Promise<void> {
 		const service = this.service(key);
 		if (!service) {
@@ -1068,12 +1234,13 @@ export class Hub {
 		if (current) {
 			return current;
 		}
-		if (!automatic) {
+		if (mode === "manual") {
 			this.stoppedServices.delete(key);
 			this.recoveryAfter.delete(key);
+			this.memoryWarnings.delete(key);
 		}
 		const starting = this.serialize(key, () =>
-			this.startReady(service, chain, automatic)
+			this.startReady(service, chain, mode)
 		);
 		this.starting.set(key, starting);
 		starting
@@ -1118,10 +1285,10 @@ export class Hub {
 	private async startReady(
 		service: Service,
 		chain: string[],
-		automatic: boolean
+		mode: StartMode
 	): Promise<void> {
 		await this.refresh(true);
-		this.assertStartWanted(service.key, automatic);
+		this.assertStartWanted(service.key, mode);
 		const current = this.processes.get(service.key);
 		const alreadyRunning = current && !current.exit && alive(current.pid);
 		if (!alreadyRunning) {
@@ -1134,28 +1301,38 @@ export class Hub {
 				continue;
 			}
 			// A foreign process cannot satisfy a managed development dependency.
-			await this.requestStart(need, [...chain, service.key], automatic);
+			await this.requestStart(
+				need,
+				[...chain, service.key],
+				mode === "memory" ? "recovery" : mode
+			);
 		}
 		if (alreadyRunning) {
-			await this.waitReady(service, automatic);
+			await this.waitReady(service, mode);
 			return;
 		}
 		const launching = this.launching
 			.catch(() => undefined)
 			.then(async () => {
 				await this.refresh();
-				this.assertStartWanted(service.key, automatic);
+				this.assertStartWanted(service.key, mode);
 				this.assertPortFree(service);
+				if (mode === "memory") {
+					this.memoryRestartAfter.set(
+						service.key,
+						this.runtime.now() + MEMORY_RESTART_COOLDOWN_MS
+					);
+				}
 				await this.processes.start(service, () =>
-					this.assertStartWanted(service.key, automatic)
+					this.assertStartWanted(service.key, mode)
 				);
 			});
 		this.launching = launching;
 		await launching;
-		await this.waitReady(service, automatic);
+		await this.waitReady(service, mode);
 	}
 
-	private assertStartWanted(key: string, automatic = false): void {
+	private assertStartWanted(key: string, mode: StartMode): void {
 		const service = this.service(key);
 		if (!service) {
 			throw new Error(`нет сервиса ${key}`);
@@ -1165,15 +1342,15 @@ export class Hub {
 		}
 		if (
 			this.cancelledStarts.has(key) ||
-			(automatic &&
+			(mode !== "manual" &&
 				(!this.recoveryEnabled ||
 					this.stoppedServices.has(key) ||
-					this.processes.get(key)?.stopping))
+					(mode === "recovery" && this.processes.get(key)?.stopping)))
 		) {
 			throw new Error(`${key}: запуск отменён запросом на остановку`);
 		}
 		if (
-			automatic &&
+			mode === "recovery" &&
 			this.processes.get(key)?.exit &&
 			!this.restartDue(service)
 		) {
@@ -1183,11 +1360,11 @@ export class Hub {
 		}
 	}
 
-	private async waitReady(service: Service, automatic: boolean): Promise<void> {
+	private async waitReady(service: Service, mode: StartMode): Promise<void> {
 		const began = Date.now();
 		const deadline = began + this.runtime.startupTimeoutMs;
 		do {
-			this.assertStartWanted(service.key, automatic);
+			this.assertStartWanted(service.key, mode);
 			// biome-ignore lint/performance/noAwaitInLoops: startup waits on the next real health reading
 			await this.refresh();
 			const managed = this.processes.get(service.key);
@@ -1260,6 +1437,11 @@ export class Hub {
 			}
 		}
 		await this.stopService(key, external);
+		await this.waitForPort(key);
+		await this.startService(key);
+	}
+
+	private async waitForPort(key: string): Promise<void> {
 		const service = this.service(key);
 		const deadline = Date.now() + PORT_FREE_MS;
 		while (
@@ -1271,7 +1453,6 @@ export class Hub {
 			await sleep(500);
 			await this.refresh();
 		}
-		await this.startService(key);
 	}
 
 	/** Starts every startable service of a project that is not up yet; returns what could not start. */

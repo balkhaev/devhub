@@ -1,18 +1,25 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { sleep } from "bun";
 
 import { catalogueSchema, type Service } from "../src/config";
 import { Hub, type HubRuntime } from "../src/hub";
+import type { ProcessInfo } from "../src/probes";
 import { type Managed, Processes } from "../src/processes";
+import { MEMORY_MIB, MEMORY_RESTART_COOLDOWN_MS } from "../src/service-memory";
 
 class FakeProcesses extends Processes {
 	readonly entries = new Map<string, Managed>();
 	readonly launches: string[] = [];
 	readonly stops: string[] = [];
+	private readonly rootDir: string;
 	onStart: (service: Service) => Promise<void> = async () => undefined;
 
-	constructor() {
-		super(".");
+	constructor(rootDir = ".") {
+		super(rootDir);
+		this.rootDir = rootDir;
 	}
 
 	override async adopt(): Promise<void> {
@@ -33,7 +40,7 @@ class FakeProcesses extends Processes {
 			command: service.command ?? "",
 			cwd: service.workdir,
 			exit: null,
-			log: "test.log",
+			log: join(this.rootDir, ".logs", "fixture.log"),
 			pid: process.pid,
 			startedAt: Date.now(),
 			stopping: false,
@@ -63,9 +70,10 @@ async function fixture(
 	services: unknown[],
 	runtime: HubRuntime = {},
 	launch: Record<string, string[]> = {},
-	projectPath = "."
+	projectPath = ".",
+	root = "."
 ) {
-	const processes = new FakeProcesses();
+	const processes = new FakeProcesses(root);
 	const ports = new Map<number, number>();
 	const hub = new Hub(
 		catalogueSchema.parse({
@@ -73,7 +81,7 @@ async function fixture(
 				{ id: "app", launch, name: "App", path: projectPath, services },
 			],
 		}),
-		".",
+		root,
 		{
 			dockerView: async () => ({ available: false, projects: [] }),
 			healthy: async () => true,
@@ -145,6 +153,128 @@ async function recoveryFixture(services: unknown[], runtime: HubRuntime = {}) {
 
 const recoveringService = (id: string, extra: Record<string, unknown> = {}) =>
 	configService(id, { restart: "on-failure", restartDelayMs: 100, ...extra });
+
+const memoryRoots = new Set<string>();
+afterEach(async () => {
+	await Promise.all(
+		[...memoryRoots].map((root) => rm(root, { force: true, recursive: true }))
+	);
+	memoryRoots.clear();
+});
+
+async function memoryFixture(maxMemoryMb: number) {
+	const root = await mkdtemp(join(tmpdir(), "devhub-memory-"));
+	memoryRoots.add(root);
+	await mkdir(join(root, ".logs"));
+	let now = Date.now();
+	let childMb = 0;
+	let scans = 0;
+	const { hub, processes } = await fixture(
+		[configService("fixture", { maxMemoryMb })],
+		{
+			now: () => now,
+			processInfo: (pids, includeDescendants) => {
+				const rootInfo = {
+					command: "",
+					memoryBytes: 2 * MEMORY_MIB,
+					name: "cmd.exe",
+					parent: 0,
+					pid: process.pid,
+				};
+				const child = {
+					command: "",
+					memoryBytes: childMb * MEMORY_MIB,
+					name: "node.exe",
+					parent: process.pid,
+					pid: process.pid + 1,
+				};
+				if (includeDescendants) {
+					scans += 1;
+					expect(pids).toEqual([process.pid]);
+					return Promise.resolve(
+						new Map<number, ProcessInfo>([
+							[rootInfo.pid, rootInfo],
+							[child.pid, child],
+						])
+					);
+				}
+				return Promise.resolve(
+					new Map(pids.includes(rootInfo.pid) ? [[rootInfo.pid, rootInfo]] : [])
+				);
+			},
+		},
+		{},
+		".",
+		root
+	);
+	await hub.start();
+	recoveringHubs.add(hub);
+	await hub.startService("app/fixture");
+	return {
+		advance: (ms: number) => {
+			now += ms;
+		},
+		hub,
+		log: (file: string) => readFile(join(root, ".logs", file), "utf8"),
+		processes,
+		sample: (mb: number) => {
+			childMb = mb;
+			return hub.monitorManagedProcesses();
+		},
+		scans: () => scans,
+	};
+}
+
+test("the unattended memory watchdog ignores a spike and restarts after two over-limit tree samples", async () => {
+	const { processes, sample, log } = await memoryFixture(10);
+	await sample(9);
+	await sample(8);
+	await sample(9);
+	expect(processes.stops).toHaveLength(0);
+	await sample(9);
+	expect(processes.stops).toEqual(["app/fixture"]);
+	expect(processes.launches).toEqual(["app/fixture", "app/fixture"]);
+	const message = "превышен лимит памяти (11 МБ, лимит 10 МБ) — перезапуск";
+	expect(await log("fixture.log")).toContain(message);
+	expect(await log("hub.log")).toContain(message);
+});
+
+test("a repeated breach within the cooldown stops the replacement and warns in the service view", async () => {
+	const { advance, hub, processes, sample, log } = await memoryFixture(10);
+	await sample(9);
+	await sample(9);
+	advance(MEMORY_RESTART_COOLDOWN_MS - 1);
+	await sample(9);
+	await sample(9);
+	advance(MEMORY_RESTART_COOLDOWN_MS);
+	await sample(9);
+	await hub.recoverExited();
+	expect(processes.stops).toHaveLength(2);
+	expect(processes.launches).toHaveLength(2);
+	const warning = "остановка: повторное превышение в течение минуты";
+	expect(await log("hub.log")).toContain(warning);
+	expect(hub.current.projects[0]?.services[0]?.warn).toContain(warning);
+});
+
+test("the watchdog allows another restart when the cooldown expires", async () => {
+	const { advance, processes, sample } = await memoryFixture(10);
+	await sample(9);
+	await sample(9);
+	advance(MEMORY_RESTART_COOLDOWN_MS);
+	await sample(9);
+	await sample(9);
+	expect(processes.stops).toHaveLength(2);
+	expect(processes.launches).toHaveLength(3);
+});
+
+test("a zero service limit opts out of watchdog sampling and remediation", async () => {
+	const { processes, sample, scans } = await memoryFixture(0);
+	await sample(40_000);
+	await sample(40_000);
+	expect(scans()).toBe(0);
+	expect(processes.stops).toHaveLength(0);
+	expect(processes.launches).toHaveLength(1);
+});
 
 test("a dead launcher recovers after its delay and concurrent manual and automatic starts share one launch", async () => {
 	const { hub, processes, crash, advance } = await recoveryFixture([
